@@ -91,7 +91,7 @@ export const findSymbolTool: Tool<typeof inputSchema> = {
   },
 
   async execute(input, ctx): Promise<ToolResult> {
-    if (input.mode !== 'outline' && (!input.symbol || !input.symbol.trim())) {
+    if (input.mode !== 'outline' && !input.symbol?.trim()) {
       return fail(`"symbol" is required when mode is "${input.mode}".`, 'find_symbol')
     }
 
