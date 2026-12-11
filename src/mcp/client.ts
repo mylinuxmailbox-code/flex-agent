@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { scrubEnv } from '../sandbox/env.js'
 import type { MCPCaller } from './adapter.js'
 import type { MCPServerConfig, MCPToolDefinition } from './types.js'
 
@@ -30,7 +31,7 @@ export class MCPServerConnection implements MCPCaller {
       // StdioClientTransport wants Record<string,string>; process.env can hold
       // undefined, which is dropped rather than stringified.
       env: Object.fromEntries(
-        Object.entries({ ...process.env, ...(this.config.env ?? {}) }).filter(
+        Object.entries({ ...scrubEnv(process.env), ...(this.config.env ?? {}) }).filter(
           (entry): entry is [string, string] => entry[1] !== undefined,
         ),
       ),

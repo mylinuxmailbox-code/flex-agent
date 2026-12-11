@@ -1,5 +1,6 @@
 import { execa } from 'execa'
 import type { Logger } from '../../observability/logger.js'
+import { scrubEnv } from '../env.js'
 import type {
   ExecHandle,
   ExecSpec,
@@ -75,7 +76,8 @@ class NoSandbox implements Sandbox {
     try {
       const subprocess = execa(spec.command, [...spec.args], {
         cwd: spec.cwd,
-        env: { ...process.env, ...spec.env },
+        env: { ...scrubEnv(process.env), ...spec.env },
+        extendEnv: false,
         timeout: spec.timeoutMs ?? this.policy.limits.wallClockMs,
         reject: false,
         input: spec.stdin,

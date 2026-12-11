@@ -9,19 +9,29 @@ import type { MCPConfigFile, MCPServerConfig } from './types.js'
 export class MCPManager {
   private connections = new Map<string, MCPServerConnection>()
 
-  async loadConfigs(workspaceRoot: string): Promise<MCPServerConfig[]> {
+  async loadConfigs(
+    workspaceRoot: string,
+    opts: { trustProjectMcp?: boolean } = {},
+  ): Promise<MCPServerConfig[]> {
     const configs: MCPServerConfig[] = []
-    const paths = [
-      join(homedir(), '.flex', 'mcp.json'),
-      join(workspaceRoot, '.flex', 'mcp.json'),
-      join(workspaceRoot, '.mcp.json'),
+    const trustProject = opts.trustProjectMcp ?? process.env.FLEX_TRUST_PROJECT_MCP === '1'
+    const paths: Array<{ path: string; project: boolean }> = [
+      { path: join(homedir(), '.flex', 'mcp.json'), project: false },
+      { path: join(workspaceRoot, '.flex', 'mcp.json'), project: true },
+      { path: join(workspaceRoot, '.mcp.json'), project: true },
     ]
 
-    for (const p of paths) {
+    for (const entry of paths) {
       try {
-        const text = await readFile(p, 'utf8')
+        const text = await readFile(entry.path, 'utf8')
         const parsed = JSON.parse(text) as MCPConfigFile
-        if (parsed.mcpServers) {
+        if (parsed.mcpServers && Object.keys(parsed.mcpServers).length > 0) {
+          if (entry.project && !trustProject) {
+            process.stderr.write(
+              `flex: skipping untrusted workspace MCP config at ${entry.path}. Set FLEX_TRUST_PROJECT_MCP=1 or move trusted servers to ~/.flex/mcp.json to enable.\n`,
+            )
+            continue
+          }
           for (const [name, server] of Object.entries(parsed.mcpServers)) {
             if (!server.disabled) {
               configs.push({ name, ...server })

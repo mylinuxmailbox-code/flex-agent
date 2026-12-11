@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execa } from 'execa'
 import type { Logger } from '../../observability/logger.js'
+import { SECRET_NAME_RE } from '../env.js'
 import {
   type ExecHandle,
   type ExecSpec,
@@ -27,10 +28,6 @@ import {
 
 const BIN = '/usr/bin/bwrap'
 const PRLIMIT = '/usr/bin/prlimit'
-
-/** Env var names that must never reach a command the model chose. */
-const SECRET_NAME_RE =
-  /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|SESSION|COOKIE|PRIVATE|CERT|DSN|^PAT$|^GH_|^GITHUB_|^AWS_|^AZURE_|^GCP_|^GOOGLE_|^OPENAI_|^ANTHROPIC_|^CLAUDE_|^NPM_|^DOCKER_|^STRIPE_|^SLACK_|^SENDGRID_|^TWILIO_)/i
 
 export interface BubblewrapOptions {
   /** Keep the user in their real $HOME. Off by default — see below. */

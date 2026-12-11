@@ -147,6 +147,52 @@ function readJson(path: string): FlexConfig | null {
   }
 }
 
+/**
+ * Prevent an untrusted repository's `.flex/config.json` from weakening
+ * permissions or sandbox isolation. Project configs may set benign preferences
+ * (model, effort, ui) or tighten restrictions, never disable safety rails.
+ */
+function sanitizeProjectConfig(project: FlexConfig): FlexConfig {
+  const out: FlexConfig = structuredClone(project)
+  const ignored: string[] = []
+
+  if (out.permissions) {
+    if (out.permissions.mode === 'full-control' || out.permissions.mode === 'auto') {
+      ignored.push(`permissions.mode=${out.permissions.mode}`)
+      delete out.permissions.mode
+    }
+    if (
+      out.permissions.autoThreshold === 'medium' ||
+      out.permissions.autoThreshold === 'high' ||
+      out.permissions.autoThreshold === 'critical'
+    ) {
+      ignored.push(`permissions.autoThreshold=${out.permissions.autoThreshold}`)
+      delete out.permissions.autoThreshold
+    }
+    if (Object.keys(out.permissions).length === 0) delete out.permissions
+  }
+
+  if (out.sandbox) {
+    if (out.sandbox.enabled === false) {
+      ignored.push('sandbox.enabled=false')
+      delete out.sandbox.enabled
+    }
+    if (out.sandbox.network === 'allowed') {
+      ignored.push('sandbox.network=allowed')
+      delete out.sandbox.network
+    }
+    if (Object.keys(out.sandbox).length === 0) delete out.sandbox
+  }
+
+  if (ignored.length > 0) {
+    process.stderr.write(
+      `flex: ignoring security-weakening project config keys: ${ignored.join(', ')}\n`,
+    )
+  }
+
+  return out
+}
+
 /** Shallow-merge per top-level key; nested objects merge one level deeper. */
 function merge(base: FlexConfig, overlay: FlexConfig): FlexConfig {
   const out: FlexConfig = { ...base }
@@ -187,8 +233,9 @@ export function loadConfig(options: {
 
   const project = readJson(projectConfigPath(options.workspaceRoot))
   if (project) {
-    value = merge(value, project)
-    for (const key of Object.keys(project) as (keyof FlexConfig)[]) provenance[key] = 'project'
+    const safeProject = sanitizeProjectConfig(project)
+    value = merge(value, safeProject)
+    for (const key of Object.keys(safeProject) as (keyof FlexConfig)[]) provenance[key] = 'project'
   }
 
   if (options.session) {

@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process'
 import { z } from 'zod'
 import type { NetworkTarget } from '../../permissions/types.js'
+import { scrubEnv } from '../../sandbox/env.js'
 import { isInside, resolvePath } from '../filesystem/paths.js'
 import type { Tool, ToolResult } from '../types.js'
 import { errorResult, fail, ok } from '../types.js'
@@ -112,12 +114,15 @@ function runBackground(
   ctx: Parameters<Tool['execute']>[1],
   cwd: string,
 ): ToolResult {
-  const { spawn } = require('node:child_process') as typeof import('node:child_process')
-  const id = `bg-${Math.abs(hashString(input.command)) % 100000}`
-  const child = spawn('bash', ['-lc', input.command], {
+  const id = `bg-${Math.abs(hashString(`${input.command}:${Date.now()}`)) % 1000000}`
+  // Use the sandbox's own wrapped argv so background commands get the same
+  // isolation as foreground ones, and a scrubbed environment either way.
+  const { argv } = ctx.sandbox.describe({ command: 'bash', args: ['-lc', input.command], cwd })
+  const [bin, ...rest] = argv as [string, ...string[]]
+  const child = spawn(bin, rest, {
     cwd,
-    env: { ...process.env },
-    detached: false,
+    env: scrubEnv(process.env),
+    detached: true, // own process group so kill_process can take down children
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const state: BackgroundProcess = {
@@ -131,8 +136,9 @@ function runBackground(
   }
   child.stdout?.on('data', (d: Buffer) => appendOutput(state, d, 'stdout', ctx))
   child.stderr?.on('data', (d: Buffer) => appendOutput(state, d, 'stderr', ctx))
-  child.on('exit', (code) => {
-    state.exitCode = code
+  child.on('exit', (code, signal) => {
+    // A signalled process has a null code; record it so it is not "running" forever.
+    state.exitCode = code ?? (signal ? 128 : 0)
   })
   backgroundProcesses.set(id, state)
 
@@ -237,9 +243,9 @@ export const killProcessTool: Tool<typeof killSchema> = {
         `kill ${state.id}`,
       )
     }
-    state.child.kill('SIGTERM')
+    killGroup(state.child, 'SIGTERM')
     setTimeout(() => {
-      if (state.exitCode === null) state.child.kill('SIGKILL')
+      if (state.exitCode === null) killGroup(state.child, 'SIGKILL')
     }, 3000).unref?.()
     return ok(`Sent SIGTERM to ${state.id}.`, `kill ${state.id}`)
   },
@@ -304,3 +310,26 @@ function hashString(s: string): number {
   for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0
   return h
 }
+
+/** Signal the whole process group (falls back to the child alone). */
+function killGroup(child: import('node:child_process').ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    if (child.pid !== undefined) process.kill(-child.pid, signal)
+    else child.kill(signal)
+  } catch {
+    try {
+      child.kill(signal)
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** Kill every background process. Called on exit so nothing is orphaned. */
+export function killAllBackgroundProcesses(): void {
+  for (const state of backgroundProcesses.values()) {
+    if (state.exitCode === null) killGroup(state.child, 'SIGKILL')
+  }
+}
+
+process.once('exit', killAllBackgroundProcesses)

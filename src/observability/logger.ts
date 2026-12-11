@@ -40,6 +40,10 @@ const SECRET_PATTERNS: readonly {
   replace: (match: string, ...groups: string[]) => string
 }[] = [
   {
+    re: /(\b(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: (_m, a: string) => `${a}…[redacted]`,
+  },
+  {
     re: /\b(sk-[A-Za-z0-9_-]{8,})[A-Za-z0-9_-]*/g,
     replace: (m) => `${m.slice(0, 11)}…[redacted]`,
   },
