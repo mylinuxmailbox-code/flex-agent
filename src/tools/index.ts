@@ -1,3 +1,4 @@
+import { findSymbolTool } from './code/symbols.js'
 import { editFileTool, writeFileTool } from './filesystem/edit.js'
 import { fileInfoTool, globTool, listDirectoryTool } from './filesystem/list.js'
 import { deleteFileTool, moveFileTool } from './filesystem/mutate.js'
@@ -25,9 +26,10 @@ export function registerBuiltinTools(registry: ToolRegistry): void {
     listDirectoryTool,
     fileInfoTool,
     globTool,
-    // search
+    // search & code intelligence
     searchTextTool,
     searchRegexTool,
+    findSymbolTool,
     // filesystem — write
     editFileTool,
     writeFileTool,
@@ -53,6 +55,7 @@ export function registerBuiltinTools(registry: ToolRegistry): void {
 
 export {
   editFileTool,
+  findSymbolTool,
   globTool,
   readFileTool,
   runCommandTool,

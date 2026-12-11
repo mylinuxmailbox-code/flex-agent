@@ -44,6 +44,7 @@ const READ_TOOLS = [
   'glob',
   'search_text',
   'search_regex',
+  'find_symbol',
   'file_info',
   'git_status',
   'git_diff',
