@@ -5,7 +5,7 @@ import { execa } from 'execa'
 import type { AgentEvent } from '../agent/events.js'
 import { SubagentRunner } from '../agent/orchestrator/runner.js'
 import { AgentRuntime } from '../agent/runtime/loop.js'
-import { loadConfig } from '../config/index.js'
+import { type FlexConfig, loadConfig } from '../config/index.js'
 import { readProjectInstructions, summariseRepository } from '../context/repo.js'
 import { mcpManager } from '../mcp/registry.js'
 import { AnthropicProvider } from '../models/anthropic.js'
@@ -39,6 +39,8 @@ export interface SessionConfig {
   workspaceRoot: string
   /** `--full-control` also disables the sandbox. */
   fullControl: boolean
+  /** Disable sandbox isolation only, keeping permission prompts active. */
+  noSandbox?: boolean
   debug: boolean
   providerId?: string
   baseURL?: string
@@ -97,7 +99,7 @@ export class Session {
 
     const { sandbox, reason } = await createSandbox({
       workspaceRoot,
-      disabled: config.fullControl,
+      disabled: config.fullControl || Boolean(config.noSandbox),
       network: { mode: 'disabled' },
       logger,
     })
@@ -112,20 +114,20 @@ export class Session {
     const resolved = loadConfig({
       workspaceRoot,
       session: {
-        model: config.model,
+        ...(config.model ? { model: config.model } : {}),
         effort: config.effort,
         permissions: { mode: config.permissionMode },
-        ...(config.fullControl ? { sandbox: { enabled: false } } : {}),
+        ...(config.fullControl || config.noSandbox ? { sandbox: { enabled: false } } : {}),
       },
     })
     const effectiveEffort = resolved.value.effort ?? config.effort
-    const effectiveModel = resolved.value.model ?? config.model
 
     const tools = new ToolRegistry()
     registerBuiltinTools(tools)
 
     const profile = effortProfile(effectiveEffort)
-    const providers = buildProviders(config)
+    const { providers, defaultModel } = buildProviders(config, resolved.value)
+    const effectiveModel = config.model || defaultModel || resolved.value.model || 'claude-opus-5-5'
     const provider =
       providers.find((p) => p.resolveModel(effectiveModel)) ?? (providers[0] as ModelProvider)
 
@@ -231,7 +233,15 @@ export class Session {
       },
     })
 
-    return new Session({ config, logger, sandbox, tools, permissions, providers, runtime })
+    return new Session({
+      config: { ...config, model: effectiveModel, effort: effectiveEffort },
+      logger,
+      sandbox,
+      tools,
+      permissions,
+      providers,
+      runtime,
+    })
   }
 
   static async resume(
@@ -301,10 +311,16 @@ export class Session {
       if (!info) continue
       this.#activeModel = info.id
       this.runtime.setModel(info.id)
+      this.runtime.setProvider(provider)
       return { ok: true, label: info.label }
     }
     const known = this.providers.flatMap((p) => p.listModels().map((m) => m.id))
     return { ok: false, reason: `Unknown model "${spec}". Known: ${known.slice(0, 8).join(', ')}…` }
+  }
+
+  /** The provider currently serving `this.model`. */
+  get activeProvider(): ModelProvider {
+    return this.resolveProvider(this.#activeModel) ?? (this.providers[0] as ModelProvider)
   }
 
   setEffort(effort: EffortLevel): void {
@@ -383,36 +399,74 @@ export class Session {
   }
 }
 
-function buildProviders(config: SessionConfig): ModelProvider[] {
-  const providers: ModelProvider[] = [
-    new AnthropicProvider({
-      apiKey: config.apiKey ?? process.env.ANTHROPIC_API_KEY,
-      baseURL: config.baseURL ?? process.env.ANTHROPIC_BASE_URL,
-    }),
-  ]
-  // An OpenAI-compatible endpoint is opt-in via env, so a user with only an
-  // Anthropic key never trips over a half-configured DeepSeek/Ollama block.
-  const openaiBase = process.env.FLEX_OPENAI_BASE_URL ?? process.env.OPENAI_BASE_URL
-  const openaiKey = process.env.FLEX_OPENAI_API_KEY ?? process.env.OPENAI_API_KEY
-  if (openaiBase) {
-    providers.push(
-      new OpenAICompatibleProvider({
-        baseURL: openaiBase,
-        apiKey: openaiKey ?? 'not-needed',
-        defaultModel: process.env.FLEX_OPENAI_MODEL,
-      }),
-    )
-  }
-  if (config.providerId === 'openai' && providers.length < 2) {
-    providers.push(
-      new OpenAICompatibleProvider({
+function buildProviders(
+  config: SessionConfig,
+  resolved: FlexConfig,
+): { providers: ModelProvider[]; defaultModel?: string } {
+  const providerCfg = resolved.provider
+  const requestedId = config.providerId ?? process.env.FLEX_PROVIDER ?? providerCfg?.id
+
+  const anthropic = new AnthropicProvider({
+    apiKey: config.apiKey ?? process.env.ANTHROPIC_API_KEY,
+    baseURL:
+      requestedId === 'anthropic'
+        ? (config.baseURL ?? process.env.ANTHROPIC_BASE_URL ?? providerCfg?.baseURL)
+        : process.env.ANTHROPIC_BASE_URL,
+  })
+
+  const openaiBase =
+    (requestedId === 'openai' || requestedId === 'openai-compatible'
+      ? config.baseURL
+      : undefined) ??
+    process.env.FLEX_BASE_URL ??
+    process.env.FLEX_OPENAI_BASE_URL ??
+    process.env.OPENAI_BASE_URL ??
+    (providerCfg?.id === 'openai-compatible' || (!providerCfg?.id && providerCfg?.baseURL)
+      ? providerCfg.baseURL
+      : undefined)
+
+  const envFromCfg = providerCfg?.apiKeyEnv ? process.env[providerCfg.apiKeyEnv] : undefined
+  const openaiKey =
+    config.apiKey ??
+    envFromCfg ??
+    process.env.FLEX_API_KEY ??
+    process.env.FLEX_OPENAI_API_KEY ??
+    process.env.OPENAI_API_KEY ??
+    process.env.OPENROUTER_API_KEY ??
+    process.env.DEEPSEEK_API_KEY
+
+  const wantOpenAI =
+    requestedId === 'openai' || requestedId === 'openai-compatible' || Boolean(openaiBase)
+  const openaiDefaultModel = process.env.FLEX_OPENAI_MODEL ?? providerCfg?.defaultModel
+
+  const openaiProvider = wantOpenAI
+    ? new OpenAICompatibleProvider({
         baseURL: openaiBase ?? 'http://127.0.0.1:11434/v1',
-        apiKey: openaiKey ?? 'ollama',
-        defaultModel: process.env.FLEX_OPENAI_MODEL,
-      }),
-    )
+        apiKey: openaiKey ?? 'not-needed',
+        defaultModel: openaiDefaultModel,
+        contextWindow: providerCfg?.contextWindow,
+        maxOutputTokens: providerCfg?.maxOutputTokens,
+      })
+    : null
+
+  const hasAnthropicKey = Boolean(
+    config.apiKey || process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN,
+  )
+  const preferOpenAI =
+    requestedId === 'openai' ||
+    requestedId === 'openai-compatible' ||
+    (Boolean(openaiProvider) && !hasAnthropicKey)
+
+  if (openaiProvider && preferOpenAI) {
+    return {
+      providers: [openaiProvider, anthropic],
+      defaultModel: openaiDefaultModel ?? 'gpt-4o',
+    }
   }
-  return providers
+  return {
+    providers: openaiProvider ? [anthropic, openaiProvider] : [anthropic],
+    defaultModel: undefined,
+  }
 }
 
 function buildNotices(config: SessionConfig, sandbox: Sandbox): string[] {

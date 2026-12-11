@@ -34,6 +34,16 @@ export const networkModeSchema = z.enum(['disabled', 'restricted', 'allowed'])
 export const flexConfigSchema = z.object({
   model: z.string().optional(),
   effort: effortSchema.optional(),
+  provider: z
+    .object({
+      id: z.enum(['anthropic', 'openai-compatible']).optional(),
+      baseURL: z.string().optional(),
+      apiKeyEnv: z.string().optional(),
+      defaultModel: z.string().optional(),
+      contextWindow: z.number().int().positive().optional(),
+      maxOutputTokens: z.number().int().positive().optional(),
+    })
+    .optional(),
   permissions: z
     .object({
       mode: permissionModeSchema.optional(),

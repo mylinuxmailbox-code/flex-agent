@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { redact } from '../observability/logger.js'
 import type { ModelProvider } from './provider.js'
 import {
   type ContentBlock,
@@ -126,8 +127,10 @@ export class AnthropicProvider implements ModelProvider {
   readonly label = 'Anthropic'
   readonly #client: Anthropic
   readonly #models: ModelInfo[]
+  readonly #hasConfiguredAuth: boolean
 
   constructor(options: AnthropicProviderOptions = {}) {
+    this.#hasConfiguredAuth = Boolean(options.apiKey || options.authToken)
     this.#client = new Anthropic({
       apiKey: options.apiKey ?? process.env.ANTHROPIC_API_KEY,
       // A proxy baseURL must not carry `/v1`; the SDK concatenates `/v1/messages`.
@@ -140,6 +143,7 @@ export class AnthropicProvider implements ModelProvider {
   }
 
   async available(): Promise<{ ok: boolean; reason?: string }> {
+    if (this.#hasConfiguredAuth) return { ok: true }
     if (process.env.ANTHROPIC_AUTH_TOKEN) return { ok: true }
     if (process.env.ANTHROPIC_API_KEY) return { ok: true }
     return { ok: false, reason: 'ANTHROPIC_API_KEY is not set' }
@@ -480,35 +484,48 @@ function convertStopReason(reason: string | null | undefined): StopReason {
 /** The SDK exposes no OverloadedError; 529 arrives as InternalServerError. */
 export function toModelError(err: unknown): ModelError {
   if (err instanceof ModelError) return err
-  if (err instanceof Anthropic.AuthenticationError) return ModelError.auth(err.message)
-  if (err instanceof Anthropic.PermissionDeniedError) {
-    return new ModelError(err.message, { kind: 'auth', status: 403 })
+  if (err instanceof Anthropic.AuthenticationError) {
+    return ModelError.auth(
+      `Authentication failed (401). Check ANTHROPIC_API_KEY: ${redact(err.message)}`,
+    )
   }
-  if (err instanceof Anthropic.RateLimitError) return ModelError.rateLimit(err.message, 429)
+  if (err instanceof Anthropic.PermissionDeniedError) {
+    return new ModelError(
+      `Permission denied (403). Check ANTHROPIC_API_KEY permissions: ${redact(err.message)}`,
+      { kind: 'auth', status: 403 },
+    )
+  }
+  if (err instanceof Anthropic.RateLimitError) return ModelError.rateLimit(redact(err.message), 429)
   if (err instanceof Anthropic.NotFoundError) {
-    return new ModelError(`Model or endpoint not found: ${err.message}`, {
+    return new ModelError(`Model or endpoint not found: ${redact(err.message)}`, {
       kind: 'invalid_request',
       status: 404,
     })
   }
   if (err instanceof Anthropic.BadRequestError) {
-    if (/context|too long|maximum.*tokens/i.test(err.message)) {
-      return ModelError.contextOverflow(err.message)
+    const msg = redact(err.message)
+    if (/context|too long|maximum.*tokens/i.test(msg)) {
+      return ModelError.contextOverflow(msg)
     }
-    return ModelError.invalidRequest(err.message, 400)
+    return ModelError.invalidRequest(msg, 400)
   }
-  if (err instanceof Anthropic.APIConnectionTimeoutError) return ModelError.timeout(err.message)
-  if (err instanceof Anthropic.APIConnectionError) return ModelError.connection(err.message, err)
-  if (err instanceof Anthropic.APIUserAbortError) return ModelError.aborted(err.message)
+  if (err instanceof Anthropic.APIConnectionTimeoutError) {
+    return ModelError.timeout(redact(err.message))
+  }
+  if (err instanceof Anthropic.APIConnectionError) {
+    return ModelError.connection(redact(err.message), err)
+  }
+  if (err instanceof Anthropic.APIUserAbortError) return ModelError.aborted(redact(err.message))
   if (err instanceof Anthropic.APIError) {
     const status = err.status ?? undefined
-    if (status === 529) return ModelError.overloaded(err.message, 529)
-    if (status === 429) return ModelError.rateLimit(err.message, 429)
+    const msg = redact(err.message)
+    if (status === 529) return ModelError.overloaded(msg, 529)
+    if (status === 429) return ModelError.rateLimit(msg, 429)
     if (status !== undefined && status >= 500) {
-      return new ModelError(err.message, { kind: 'overloaded', status, retryable: true })
+      return new ModelError(msg, { kind: 'overloaded', status, retryable: true })
     }
-    return new ModelError(err.message, { kind: 'invalid_request', status })
+    return new ModelError(msg, { kind: 'invalid_request', status })
   }
   if (isAbortError(err)) return ModelError.aborted()
-  return ModelError.unknown(err instanceof Error ? err.message : String(err), err)
+  return ModelError.unknown(redact(err instanceof Error ? err.message : String(err)), err)
 }

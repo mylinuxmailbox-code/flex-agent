@@ -99,6 +99,11 @@ export class AgentRuntime {
     ;(this.#opts as { model: string }).model = model
   }
 
+  /** Switch the active provider when changing to a model served elsewhere. */
+  setProvider(provider: ModelProvider): void {
+    ;(this.#opts as { provider: ModelProvider }).provider = provider
+  }
+
   /** Change effort without discarding the conversation. */
   setEffort(effort: EffortProfile): void {
     ;(this.#opts as { effort: EffortProfile }).effort = effort

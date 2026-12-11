@@ -1,4 +1,5 @@
 import OpenAI from 'openai'
+import { redact } from '../observability/logger.js'
 import type { ModelProvider } from './provider.js'
 import {
   type ContentBlock,
@@ -38,6 +39,7 @@ export interface OpenAICompatibleOptions {
   contextWindow?: number
   maxOutputTokens?: number
   timeoutMs?: number
+  maxRetries?: number
 }
 
 /** Models offered when the server does not advertise a catalogue. */
@@ -93,7 +95,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       // relative to it.
       baseURL: options.baseURL,
       apiKey: options.apiKey ?? 'not-needed',
-      maxRetries: 2,
+      maxRetries: options.maxRetries ?? 2,
       timeout: options.timeoutMs ?? 300_000,
     })
   }
@@ -105,7 +107,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     } catch (err) {
       return {
         ok: false,
-        reason: `cannot reach ${this.#options.baseURL}: ${err instanceof Error ? err.message : String(err)}`,
+        reason: `cannot reach ${this.#options.baseURL}: ${redact(err instanceof Error ? err.message : String(err))}`,
       }
     }
   }
@@ -364,15 +366,23 @@ function toModelError(err: unknown): ModelError {
   if (err instanceof ModelError) return err
   if (err instanceof OpenAI.APIError) {
     const status = err.status
-    if (status === 401 || status === 403) return ModelError.auth(err.message)
-    if (status === 429) return ModelError.rateLimit(err.message, 429)
-    if (status !== undefined && status >= 500) {
-      return new ModelError(err.message, { kind: 'overloaded', status, retryable: true })
+    const msg = redact(err.message)
+    if (status === 401 || status === 403) {
+      return ModelError.auth(
+        `Authentication failed (${status}). Check OPENAI_API_KEY / FLEX_OPENAI_API_KEY: ${msg}`,
+      )
     }
-    return new ModelError(err.message, { kind: 'invalid_request', status })
+    if (status === 429) return ModelError.rateLimit(msg, 429)
+    if (status !== undefined && status >= 500) {
+      return new ModelError(msg, { kind: 'overloaded', status, retryable: true })
+    }
+    return new ModelError(msg, { kind: 'invalid_request', status })
   }
-  if (err instanceof OpenAI.APIConnectionTimeoutError) return ModelError.timeout(err.message)
-  if (err instanceof OpenAI.APIConnectionError) return ModelError.connection(err.message, err)
+  if (err instanceof OpenAI.APIConnectionTimeoutError)
+    return ModelError.timeout(redact(err.message))
+  if (err instanceof OpenAI.APIConnectionError) {
+    return ModelError.connection(redact(err.message), err)
+  }
   if (isAbortError(err)) return ModelError.aborted()
-  return ModelError.unknown(err instanceof Error ? err.message : String(err), err)
+  return ModelError.unknown(redact(err instanceof Error ? err.message : String(err)), err)
 }
