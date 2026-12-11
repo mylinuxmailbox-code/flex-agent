@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -51,8 +51,11 @@ export class SnapshotManager {
     // Optionally persist to disk for forensics
     try {
       const snapFile = join(this.baseDir, `${snapshot.id}.json`)
-      await mkdir(dirname(snapFile), { recursive: true })
-      await writeFile(snapFile, JSON.stringify(snapshot, null, 2), 'utf8')
+      await mkdir(dirname(snapFile), { recursive: true, mode: 0o700 })
+      await writeFile(snapFile, JSON.stringify(snapshot, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      })
     } catch {
       // non-fatal
     }
@@ -68,69 +71,109 @@ export class SnapshotManager {
     return this.redoStack.length > 0
   }
 
-  async undo(): Promise<{ success: boolean; message: string; path?: string }> {
-    const snapshot = this.undoStack.pop()
-    if (!snapshot) {
-      return { success: false, message: 'Nothing to undo.' }
-    }
-
+  /** Read current content, or null when the file does not exist. */
+  private async current(path: string): Promise<string | null> {
     try {
-      if (snapshot.previousContent === null) {
-        // Was created; undoing means deleting it
-        await rm(snapshot.path, { force: true })
-      } else {
-        // Restore previous content
-        await mkdir(dirname(snapshot.path), { recursive: true })
-        await writeFile(snapshot.path, snapshot.previousContent, 'utf8')
-      }
-
-      this.redoStack.push(snapshot)
-      return {
-        success: true,
-        message: `Undid ${snapshot.summary} on ${snapshot.path}`,
-        path: snapshot.path,
-      }
+      return await readFile(path, 'utf8')
     } catch (err) {
-      // Put it back if restore failed
-      this.undoStack.push(snapshot)
-      return {
-        success: false,
-        message: `Failed to undo: ${err instanceof Error ? err.message : String(err)}`,
-        path: snapshot.path,
-      }
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw err
     }
   }
 
-  async redo(): Promise<{ success: boolean; message: string; path?: string }> {
-    const snapshot = this.redoStack.pop()
-    if (!snapshot) {
-      return { success: false, message: 'Nothing to redo.' }
+  /** Write via temp file + rename so a crash never leaves a half-written file. */
+  private async apply(path: string, content: string | null): Promise<void> {
+    if (content === null) {
+      await rm(path, { force: true })
+      return
     }
-
+    await mkdir(dirname(path), { recursive: true })
+    const tmp = `${path}.flex-tmp-${process.pid}-${Date.now()}`
     try {
-      if (snapshot.newContent === null) {
-        // Redoing a delete
-        await rm(snapshot.path, { force: true })
-      } else {
-        // Redoing content write
-        await mkdir(dirname(snapshot.path), { recursive: true })
-        await writeFile(snapshot.path, snapshot.newContent, 'utf8')
-      }
-
-      this.undoStack.push(snapshot)
-      return {
-        success: true,
-        message: `Redid ${snapshot.summary} on ${snapshot.path}`,
-        path: snapshot.path,
-      }
+      await writeFile(tmp, content, 'utf8')
+      await rename(tmp, path)
     } catch (err) {
-      this.redoStack.push(snapshot)
+      await rm(tmp, { force: true })
+      throw err
+    }
+  }
+
+  /**
+   * Move `from` -> `to` state, but only if the file still holds `expected`.
+   * Refusing on mismatch prevents clobbering edits the user (or a shell
+   * command) made after the recorded change.
+   */
+  private async transition(
+    snapshot: FileSnapshot,
+    expected: string | null,
+    target: string | null,
+    verb: 'undo' | 'redo',
+  ): Promise<{ success: boolean; message: string; path?: string }> {
+    const path = snapshot.path
+    let now: string | null
+    try {
+      now = await this.current(path)
+    } catch (err) {
       return {
         success: false,
-        message: `Failed to redo: ${err instanceof Error ? err.message : String(err)}`,
-        path: snapshot.path,
+        path,
+        message: `Cannot ${verb} ${snapshot.summary}: unable to read ${path} (${err instanceof Error ? err.message : String(err)}).`,
       }
     }
+    if (now !== expected) {
+      const state = now === null ? 'no longer exists' : 'was changed since the recorded edit'
+      return {
+        success: false,
+        path,
+        message: `Refusing to ${verb} ${snapshot.summary}: ${path} ${state}. Nothing was modified; the entry is kept so you can retry after resolving it.`,
+      }
+    }
+    try {
+      await this.apply(path, target)
+    } catch (err) {
+      return {
+        success: false,
+        path,
+        message: `Failed to ${verb} ${snapshot.summary}: ${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
+    return {
+      success: true,
+      path,
+      message: `${verb === 'undo' ? 'Undid' : 'Redid'} ${snapshot.summary} on ${path}`,
+    }
+  }
+
+  async undo(): Promise<{ success: boolean; message: string; path?: string }> {
+    const snapshot = this.undoStack[this.undoStack.length - 1]
+    if (!snapshot) return { success: false, message: 'Nothing to undo.' }
+    const res = await this.transition(
+      snapshot,
+      snapshot.newContent,
+      snapshot.previousContent,
+      'undo',
+    )
+    if (res.success) {
+      this.undoStack.pop()
+      this.redoStack.push(snapshot)
+    }
+    return res
+  }
+
+  async redo(): Promise<{ success: boolean; message: string; path?: string }> {
+    const snapshot = this.redoStack[this.redoStack.length - 1]
+    if (!snapshot) return { success: false, message: 'Nothing to redo.' }
+    const res = await this.transition(
+      snapshot,
+      snapshot.previousContent,
+      snapshot.newContent,
+      'redo',
+    )
+    if (res.success) {
+      this.redoStack.pop()
+      this.undoStack.push(snapshot)
+    }
+    return res
   }
 
   history(): readonly FileSnapshot[] {

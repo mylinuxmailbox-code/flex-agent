@@ -52,7 +52,7 @@ export interface SubagentResult {
   report: string
   usage: Usage
   durationMs: number
-  status: 'completed' | 'failed' | 'cancelled'
+  status: 'completed' | 'partial' | 'failed' | 'cancelled'
   error?: string
   /** Tool calls made, for the agents panel. */
   toolCalls: number
@@ -67,7 +67,17 @@ export interface FanOutOptions {
   onActivity?: (id: string, text: string) => void
   /** Hard cap regardless of the effort profile. */
   maxConcurrency?: number
+  /** Tool-using turns per subagent before wrap-up. Default 24. */
+  maxTurns?: number
+  /** Wrap-up attempts after the turn budget is spent. Default 2. */
+  maxContinuations?: number
+  /** Retries of a single failed model turn. Default 2. */
+  maxTurnRetries?: number
 }
+
+const DEFAULT_MAX_TURNS = 24
+const DEFAULT_MAX_CONTINUATIONS = 2
+const DEFAULT_TURN_RETRIES = 2
 
 export interface SubagentRunnerDeps {
   provider: ModelProvider
@@ -134,99 +144,123 @@ export class SubagentRunner {
     const effort = spec.effort ?? this.#deps.effort.subagents ?? 'high'
     const model = spec.model ?? this.#deps.model
 
+    const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS
+    const maxContinuations = options.maxContinuations ?? DEFAULT_MAX_CONTINUATIONS
+    const maxTurnRetries = options.maxTurnRetries ?? DEFAULT_TURN_RETRIES
+    let partial = false
+    let note: string | undefined
+
     try {
-      let events = this.#deps.provider.stream({
-        model,
-        system: { text: roleSystemPrompt(spec.role, spec.task) },
-        messages: [{ role: 'user', content: [{ type: 'text', text: spec.task }] }],
-        tools: allowed
-          .map((name) => this.#deps.tools.get(name))
-          .filter(Boolean)
-          .map((tool) => ({
-            name: tool!.name,
-            description: tool!.description,
-            inputSchema: this.#jsonSchema(tool!),
-          })),
-        effort,
-        signal: options.signal,
-      })
+      // Full history is kept so every turn sees the task and prior tool results.
+      const history: AgentMessage[] = [
+        { role: 'user', content: [{ type: 'text', text: spec.task }] },
+      ]
+      const toolDefs = allowed
+        .map((name) => this.#deps.tools.get(name))
+        .filter(Boolean)
+        .map((tool) => ({
+          name: tool!.name,
+          description: tool!.description,
+          inputSchema: this.#jsonSchema(tool!),
+        }))
 
-      // Drive the subagent loop: stream, run tools, feed back, repeat.
-      const drive = (async () => {
-        for (let turn = 0; turn < 24; turn++) {
+      type Pending = { id: string; name: string; input: unknown }
+      const runTurn = async (withTools: boolean): Promise<{ text: string; pending: Pending[] }> => {
+        let lastErr: unknown
+        for (let attempt = 0; attempt <= maxTurnRetries; attempt++) {
           const collected: string[] = []
-          const pending: Array<{ id: string; name: string; input: unknown }> = []
-
-          for await (const event of events) {
-            if (event.type === 'text_delta') collected.push(event.text)
-            else if (event.type === 'tool_call_end') {
-              pending.push({ id: event.id, name: event.name, input: event.input })
-            } else if (event.type === 'usage') usage = event.usage
-            else if (event.type === 'done') break
-            else if (event.type === 'error') throw event.error
+          const pending: Pending[] = []
+          try {
+            const events = this.#deps.provider.stream({
+              model,
+              system: { text: roleSystemPrompt(spec.role, spec.task) },
+              messages: history,
+              tools: withTools ? toolDefs : [],
+              effort,
+              signal: options.signal,
+            })
+            for await (const event of events) {
+              if (event.type === 'text_delta') collected.push(event.text)
+              else if (event.type === 'tool_call_end') {
+                pending.push({ id: event.id, name: event.name, input: event.input })
+              } else if (event.type === 'usage') usage = event.usage
+              else if (event.type === 'done') break
+              else if (event.type === 'error') throw event.error
+            }
+            return { text: collected.join(''), pending }
+          } catch (err) {
+            if (isAbortError(err) || options.signal.aborted) throw err
+            lastErr = err
           }
-
-          if (pending.length === 0) {
-            report = collected.join('')
-            return
-          }
-
-          const results = await Promise.all(
-            pending.map(async (call) => {
-              toolCalls++
-              options.onActivity?.(spec.id, `${definition.label}: ${call.name}`)
-              return this.#callTool(call, allowed, spec, options.signal)
-            }),
-          )
-
-          // Continue the subagent's conversation with the tool results.
-          const messages: AgentMessage[] = [
-            {
-              role: 'assistant',
-              content: [
-                ...(collected.length > 0
-                  ? [{ type: 'text' as const, text: collected.join('') }]
-                  : []),
-                ...pending.map((c) => ({
-                  type: 'tool_use' as const,
-                  id: c.id,
-                  name: c.name,
-                  input: c.input,
-                })),
-              ],
-            },
-            {
-              role: 'user',
-              content: results.map((r) => ({
-                type: 'tool_result' as const,
-                toolUseId: r.toolUseId,
-                content: r.content,
-                isError: r.isError,
-              })),
-            },
-          ]
-
-          const followUp = this.#deps.provider.stream({
-            model,
-            system: { text: roleSystemPrompt(spec.role, spec.task) },
-            messages,
-            tools: allowed
-              .map((name) => this.#deps.tools.get(name))
-              .filter(Boolean)
-              .map((tool) => ({
-                name: tool!.name,
-                description: tool!.description,
-                inputSchema: this.#jsonSchema(tool!),
-              })),
-            effort,
-            signal: options.signal,
-          })
-          events = followUp
         }
-        report = report || 'Subagent reached its turn limit without reporting.'
-      })()
+        throw lastErr
+      }
 
-      await drive
+      let finished = false
+      for (let turn = 0; turn < maxTurns && !finished; turn++) {
+        const { text, pending } = await runTurn(true)
+        if (pending.length === 0) {
+          report = text
+          finished = true
+          break
+        }
+        if (text) report = text
+        const results = await Promise.all(
+          pending.map(async (call) => {
+            toolCalls++
+            options.onActivity?.(spec.id, `${definition.label}: ${call.name}`)
+            return this.#callTool(call, allowed, spec, options.signal)
+          }),
+        )
+        history.push(
+          {
+            role: 'assistant',
+            content: [
+              ...(text ? [{ type: 'text' as const, text }] : []),
+              ...pending.map((c) => ({
+                type: 'tool_use' as const,
+                id: c.id,
+                name: c.name,
+                input: c.input,
+              })),
+            ],
+          },
+          {
+            role: 'user',
+            content: results.map((r) => ({
+              type: 'tool_result' as const,
+              toolUseId: r.toolUseId,
+              content: r.content,
+              isError: r.isError,
+            })),
+          },
+        )
+      }
+
+      if (!finished) {
+        // Turn budget exhausted. Bounded continuation: ask for a final report
+        // with tools disabled, so the subagent cannot loop forever.
+        partial = true
+        note = `Subagent hit its ${maxTurns}-turn limit; report is a wrap-up of work so far.`
+        for (let c = 0; c < maxContinuations; c++) {
+          const prompt = {
+            type: 'text' as const,
+            text: 'Your turn budget is exhausted. Do not call any more tools. Write your final report now: what you completed, what you found, and what remains unfinished.',
+          }
+          const last = history[history.length - 1]
+          if (last && last.role === 'user') {
+            history[history.length - 1] = { role: 'user', content: [...last.content, prompt] }
+          } else {
+            history.push({ role: 'user', content: [prompt] })
+          }
+          const { text } = await runTurn(false)
+          if (text.trim()) {
+            report = text
+            break
+          }
+        }
+        if (!report.trim()) report = 'Subagent reached its turn limit without producing a report.'
+      }
     } catch (err) {
       if (isAbortError(err)) {
         return { ...this.#cancelled(spec), durationMs: Date.now() - started, toolCalls }
@@ -235,7 +269,7 @@ export class SubagentRunner {
         id: spec.id,
         role: spec.role,
         label: definition.label,
-        report: '',
+        report: report.trim(),
         usage,
         durationMs: Date.now() - started,
         status: 'failed',
@@ -251,7 +285,8 @@ export class SubagentRunner {
       report: report.trim(),
       usage,
       durationMs: Date.now() - started,
-      status: 'completed',
+      status: partial ? 'partial' : 'completed',
+      ...(note ? { error: note } : {}),
       toolCalls,
     }
   }
@@ -357,7 +392,13 @@ export function formatSubagentResults(results: readonly SubagentResult[]): strin
   return results
     .map((r) => {
       if (r.status === 'cancelled') return `## ${r.label}\n\nCancelled.`
-      if (r.status === 'failed') return `## ${r.label}\n\nFailed: ${r.error ?? 'unknown error'}`
+      if (r.status === 'failed') {
+        const partialReport = r.report ? `\n\nPartial report before failure:\n${r.report}` : ''
+        return `## ${r.label}\n\nFailed: ${r.error ?? 'unknown error'}${partialReport}`
+      }
+      if (r.status === 'partial') {
+        return `## ${r.label} (partial)\n\n${r.error ?? 'Incomplete.'}\n\n${r.report}`
+      }
       return `## ${r.label}\n\n${r.report}`
     })
     .join('\n\n')

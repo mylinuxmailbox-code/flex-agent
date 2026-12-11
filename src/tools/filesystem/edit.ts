@@ -95,9 +95,9 @@ export const editFileTool: Tool<typeof inputSchema> = {
       : original.replace(input.old_string, input.new_string)
 
     try {
-      await SnapshotManager.get().record(abs, original, updated, `edit ${input.path}`)
       await mkdir(dirname(abs), { recursive: true })
       await writeFile(abs, updated, 'utf8')
+      await SnapshotManager.get().record(abs, original, updated, `edit ${input.path}`)
     } catch (err) {
       return errorResult(err, `edit ${input.path}`)
     }
@@ -225,14 +225,14 @@ export const writeFileTool: Tool<typeof writeSchema> = {
     }
 
     try {
+      await mkdir(dirname(abs), { recursive: true })
+      await writeFile(abs, input.content, 'utf8')
       await SnapshotManager.get().record(
         abs,
         existed ? before : null,
         input.content,
         `${existed ? 'replace' : 'create'} ${input.path}`,
       )
-      await mkdir(dirname(abs), { recursive: true })
-      await writeFile(abs, input.content, 'utf8')
     } catch (err) {
       return errorResult(err, `write ${input.path}`)
     }
