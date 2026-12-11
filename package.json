@@ -1,5 +1,5 @@
 {
-  "name": "flex",
+  "name": "flex-agent",
   "version": "0.1.0",
   "description": "Flex — an autonomous coding agent for your terminal.",
   "type": "module",

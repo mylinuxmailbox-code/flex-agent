@@ -11,7 +11,7 @@ import { z } from 'zod'
 import type { ActionDescription } from '../../permissions/types.js'
 import { errorResult, fail, ok, type Tool, type ToolContext, type ToolResult } from '../types.js'
 import { htmlToText } from './html-to-text.js'
-import { canonicalUrl, checkUrl } from './ssrf-guard.js'
+import { canonicalUrl, checkUrl, safeFetch } from './ssrf-guard.js'
 
 const inputSchema = z.object({
   url: z.string().url().describe('The URL to fetch.'),
@@ -69,7 +69,7 @@ export const webFetchTool: Tool<typeof inputSchema> = {
 
     let html: string
     try {
-      const response = await fetch(canonical, {
+      const response = await safeFetch(canonical, {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36',
@@ -77,7 +77,6 @@ export const webFetchTool: Tool<typeof inputSchema> = {
           'Accept-Language': 'en-US,en;q=0.9',
         },
         signal: AbortSignal.timeout(input.timeout_ms),
-        redirect: 'follow',
       })
 
       if (!response.ok) {

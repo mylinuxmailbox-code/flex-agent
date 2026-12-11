@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { htmlToText } from '../src/tools/web/html-to-text.js'
-import { canonicalUrl, checkUrl } from '../src/tools/web/ssrf-guard.js'
+import { canonicalUrl, checkUrl, safeFetch } from '../src/tools/web/ssrf-guard.js'
 
 describe('SSRF guard', () => {
   it('blocks localhost and loopback addresses', () => {
@@ -77,5 +77,57 @@ describe('htmlToText', () => {
     const html = '<p>&quot;Hello&quot; &amp; &lt;World&gt; &#39;test&#39;</p>'
     const text = htmlToText(html, 'https://example.com')
     expect(text).toContain('"Hello" & <World> \'test\'')
+  })
+})
+
+describe('SSRF guard hardening', () => {
+  it('blocks IPv4-mapped IPv6, CGNAT and obfuscated loopback literals', () => {
+    expect(checkUrl('http://[::ffff:127.0.0.1]/').allowed).toBe(false)
+    expect(checkUrl('http://[::ffff:7f00:1]/').allowed).toBe(false)
+    expect(checkUrl('http://100.64.0.1/').allowed).toBe(false)
+    expect(checkUrl('http://2130706433/').allowed).toBe(false)
+    expect(checkUrl('http://0x7f.1/').allowed).toBe(false)
+    expect(checkUrl('http://[fe80::1]/').allowed).toBe(false)
+  })
+  it('allows public IP literals', () => {
+    expect(checkUrl('http://8.8.8.8/').allowed).toBe(true)
+  })
+})
+
+describe('safeFetch', () => {
+  const ok = () => new Response('ok', { status: 200 })
+  it('refuses hosts that resolve to private addresses', async () => {
+    await expect(
+      safeFetch('https://evil.example/', {
+        resolve: async () => ['127.0.0.1'],
+        fetchImpl: async () => ok(),
+      }),
+    ).rejects.toThrow(/private/)
+  })
+  it('re-checks every redirect hop', async () => {
+    const fetchImpl = async (u: string | URL | Request) =>
+      String(u).startsWith('https://public.example')
+        ? new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/' } })
+        : ok()
+    await expect(
+      safeFetch('https://public.example/', { resolve: async () => ['93.184.216.34'], fetchImpl }),
+    ).rejects.toThrow(/Blocked/)
+  })
+  it('follows safe redirects and caps redirect loops', async () => {
+    let n = 0
+    const loop = async () =>
+      new Response(null, { status: 302, headers: { location: `https://p.example/${n++}` } })
+    await expect(
+      safeFetch('https://p.example/', {
+        resolve: async () => ['93.184.216.34'],
+        fetchImpl: loop,
+        maxRedirects: 3,
+      }),
+    ).rejects.toThrow(/redirects/)
+    const res = await safeFetch('https://p.example/', {
+      resolve: async () => ['93.184.216.34'],
+      fetchImpl: async () => ok(),
+    })
+    expect(res.status).toBe(200)
   })
 })
